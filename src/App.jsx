@@ -65,11 +65,32 @@ const saveSettings = s => localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
 const pad       = n => String(n).padStart(2,"0");
 const fmtMoney  = n => `$${Number(n||0).toFixed(2)}`;
-const fmtTime   = ts => { if(!ts)return"—"; const d=new Date(ts); let h=d.getHours(),m=d.getMinutes(),ap=h>=12?"PM":"AM"; h=h%12||12; return`${h}:${pad(m)} ${ap}`; };
-const fmtDate   = ts => { if(!ts)return""; const d=new Date(ts); return`${d.getMonth()+1}/${d.getDate()}/${d.getFullYear()}`; };
+// ─── STORE TIME ZONE ──────────────────────────────────────────────────────────
+// Every date and time is shown and entered in New York time, whatever device is used.
+const STORE_TZ = "America/New_York";
+const _nyFmt = new Intl.DateTimeFormat("en-US",{timeZone:STORE_TZ,hourCycle:"h23",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",weekday:"short"});
+const _dows = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+const nyParts = ts => { const o={}; for(const p of _nyFmt.formatToParts(new Date(ts))) o[p.type]=p.value; return {y:+o.year,mo:+o.month,d:+o.day,h:(+o.hour)%24,mi:+o.minute,s:+o.second,dow:_dows.indexOf(o.weekday)}; };
+const nyDateStr = ts => { const p=nyParts(ts); return`${p.y}-${pad(p.mo)}-${pad(p.d)}`; };
+const nyTimeStr = ts => { const p=nyParts(ts); return`${pad(p.h)}:${pad(p.mi)}`; };
+const addDaysStr = (date,n) => { const[y,mo,d]=date.split("-").map(Number); return new Date(Date.UTC(y,mo-1,d+n)).toISOString().slice(0,10); };
+// New York wall-clock date ("YYYY-MM-DD") + time ("HH:MM") -> real Date
+const nyToDate = (date,time) => {
+  const[y,mo,d]=date.split("-").map(Number),[h,mi]=time.split(":").map(Number);
+  const want=Date.UTC(y,mo-1,d,h,mi); let t=want;
+  for(let i=0;i<3;i++){ const p=nyParts(t); t-= (Date.UTC(p.y,p.mo-1,p.d,p.h,p.mi)-want); }
+  return new Date(t);
+};
+const fmtTime   = ts => { if(!ts)return"—"; const p=nyParts(ts); let h=p.h; const ap=h>=12?"PM":"AM"; h=h%12||12; return`${h}:${pad(p.mi)} ${ap}`; };
+const fmtDate   = ts => { if(!ts)return""; const p=nyParts(ts); return`${p.mo}/${p.d}/${p.y}`; };
+// Hours of one entry; a broken entry (clock-out not after clock-in) counts as 0, never negative
+const entryHrs  = e => { if(!e.clock_in||!e.clock_out)return 0; return Math.max(0,(new Date(e.clock_out)-new Date(e.clock_in))/3600000); };
+// An open shift counts as "clocked in" for 24 hours (the server allows clock-out for 24 hours)
+const isOpenRecent = e => !!e.clock_in && !e.clock_out && (Date.now()-new Date(e.clock_in)) < 24*3600000;
+const escHtml   = v => String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt24     = t  => { if(!t)return""; const[h,m]=t.split(":").map(Number); return`${h%12||12}:${pad(m)} ${h>=12?"PM":"AM"}`; };
-const hoursFrom = list => { let t=0; for(const e of list) if(e.clock_in&&e.clock_out) t+=(new Date(e.clock_out)-new Date(e.clock_in))/3600000; return t; };
-const isToday   = ts => { const d=new Date(ts),n=new Date(); return d.getDate()===n.getDate()&&d.getMonth()===n.getMonth()&&d.getFullYear()===n.getFullYear(); };
+const hoursFrom = list => { let t=0; for(const e of list) t+=entryHrs(e); return t; };
+const isToday   = ts => nyDateStr(ts)===nyDateStr(Date.now());
 const getSched  = w  => { if(!w.schedule)return DEFAULT_SCHED; return typeof w.schedule==="string"?JSON.parse(w.schedule):w.schedule; };
 const schedSummary = s => { const active=DAYS.filter(d=>s?.[d]?.active); if(!active.length)return"No scheduled days"; const names=active.map(d=>d.slice(0,3)).join(", "); const times=active.map(d=>`${fmt24(s[d].start)}–${fmt24(s[d].end)}`); return times.every(t=>t===times[0])?`${names}  ${times[0]}`:`${names} (varied)`; };
 const geoDist   = (la1,ln1,la2,ln2) => { const R=6371000,dL=(la2-la1)*Math.PI/180,dN=(ln2-ln1)*Math.PI/180; const a=Math.sin(dL/2)**2+Math.cos(la1*Math.PI/180)*Math.cos(la2*Math.PI/180)*Math.sin(dN/2)**2; return R*2*Math.atan2(Math.sqrt(a),Math.sqrt(1-a)); };
@@ -77,28 +98,19 @@ const useNow    = () => { const[n,s]=useState(new Date()); useEffect(()=>{const 
 
 // ─── WEEKLY HELPERS (Sun–Fri cycle) ───────────────────────────────────────────
 // Returns the Sunday that starts the week containing `date`
-const getWeekSunday = date => {
-  const d = new Date(date);
-  const day = d.getDay(); // 0=Sun … 6=Sat
+const weekKey = date => {
+  const day = nyParts(date).dow; // 0=Sun … 6=Sat (New York)
   // If Saturday, roll to next Sunday (Saturday is NOT in this week)
-  if (day === 6) {
-    d.setDate(d.getDate() + 1);
-  } else {
-    d.setDate(d.getDate() - day);
-  }
-  d.setHours(0,0,0,0);
-  return d;
+  return addDaysStr(nyDateStr(date), day === 6 ? 1 : -day);
 };
+// The Sunday that starts the week (as a date-only value at noon UTC, read with UTC getters)
+const getWeekSunday = date => new Date(weekKey(date) + "T12:00:00Z");
 // Returns the Friday that ends the week containing `date`
 const getWeekFriday = date => {
   const sun = getWeekSunday(date);
-  const fri = new Date(sun);
-  fri.setDate(sun.getDate() + 5);
-  fri.setHours(23,59,59,999);
-  return fri;
+  return new Date(sun.getTime() + 5 * 86400000);
 };
 // Key string "YYYY-MM-DD" for the Sunday of the week
-const weekKey = date => getWeekSunday(date).toISOString().slice(0,10);
 
 // Given a list of entries, group them by week and return sorted array of weeks
 // Each week: { key, sunday, friday, entries }
@@ -147,7 +159,7 @@ const buildWorkerWeeks = (workerEntries, workerPayments) => {
   return Object.values(map).sort((a,b) => a.sunday - b.sunday);
 };
 
-const fmtDateSlash = d => `${pad(d.getMonth()+1)}/${pad(d.getDate())}/${d.getFullYear()}`;
+const fmtDateSlash = d => `${pad(d.getUTCMonth()+1)}/${pad(d.getUTCDate())}/${d.getUTCFullYear()}`;
 
 // ─── NOTIFICATION HELPERS ─────────────────────────────────────────────────────
 // These call your Supabase Edge Functions (see README for deployment)
@@ -178,9 +190,9 @@ const sendEmail = async (settings, to, subject, html) => {
 const paymentEmailHtml = (workerName, amount, methods, note, appUrl="") => {
   const methodRows = (methods||[]).map(m =>
     `<tr>
-      <td style="padding:8px 14px;border-bottom:1px solid #f0ece4;color:#555;font-size:14px">${m.method}</td>
+      <td style="padding:8px 14px;border-bottom:1px solid #f0ece4;color:#555;font-size:14px">${escHtml(m.method)}</td>
       <td style="padding:8px 14px;border-bottom:1px solid #f0ece4;font-weight:700;color:#222;font-size:14px;text-align:right">
-        ${fmtMoney(m.amount)}${m.checkNumber?` <span style="color:#888;font-size:12px;font-weight:400">(Check #${m.checkNumber})</span>`:""}
+        ${fmtMoney(m.amount)}${m.checkNumber?` <span style="color:#888;font-size:12px;font-weight:400">(Check #${escHtml(m.checkNumber)})</span>`:""}
       </td>
     </tr>`
   ).join("");
@@ -194,7 +206,7 @@ const paymentEmailHtml = (workerName, amount, methods, note, appUrl="") => {
     <div style="color:#fff;font-size:19px;font-weight:700;font-family:Georgia,serif;letter-spacing:.5px">Payment Confirmation</div>
   </div>
   <div style="padding:28px 32px">
-    <p style="color:#555;font-size:15px;margin:0 0 20px;line-height:1.6">Hi <strong style="color:#222">${workerName}</strong>, your payment has been recorded by MCX.</p>
+    <p style="color:#555;font-size:15px;margin:0 0 20px;line-height:1.6">Hi <strong style="color:#222">${escHtml(workerName)}</strong>, your payment has been recorded by MCX.</p>
     <div style="background:#f9f5f0;border-radius:10px;overflow:hidden;margin-bottom:20px;border:1px solid #ece8e0">
       <div style="padding:10px 14px;background:#ece8e0;font-size:11px;color:#956342;font-weight:700;letter-spacing:1px">PAYMENT BREAKDOWN</div>
       <table style="width:100%;border-collapse:collapse">${methodRows}</table>
@@ -203,7 +215,7 @@ const paymentEmailHtml = (workerName, amount, methods, note, appUrl="") => {
       <span style="color:rgba(255,255,255,.8);font-size:14px">Total Paid</span>
       <span style="color:#fff;font-size:24px;font-weight:700">${fmtMoney(amount)}</span>
     </div>
-    ${note?`<p style="color:#999;font-size:13px;margin-top:14px;font-style:italic;line-height:1.5">${note}</p>`:""}
+    ${note?`<p style="color:#999;font-size:13px;margin-top:14px;font-style:italic;line-height:1.5">${escHtml(note)}</p>`:""}
   </div>
   <div style="padding:14px 32px;background:#f9f5f0;text-align:center;font-size:12px;color:#bbb;border-top:1px solid #ece8e0">
     MCX Payroll System &nbsp;·&nbsp; This is an automated message
@@ -214,12 +226,12 @@ const paymentEmailHtml = (workerName, amount, methods, note, appUrl="") => {
 // ─── EXCEL (CSV) EXPORT — Weekly Breakdown ────────────────────────────────────
 const exportCSV = ({workers, entries, payments, reminders, from, to}) => {
   const inRange = ts => {
-    const d = new Date(ts);
-    if (from && d < new Date(from + "T00:00:00")) return false;
-    if (to   && d > new Date(to   + "T23:59:59")) return false;
+    const d = nyDateStr(ts);
+    if (from && d < from) return false;
+    if (to   && d > to)   return false;
     return true;
   };
-  const label = from && to ? `${from}_to_${to}` : new Date().toISOString().slice(0, 10);
+  const label = from && to ? `${from}_to_${to}` : nyDateStr(Date.now());
 
   const rows = [];
 
@@ -255,7 +267,7 @@ const exportCSV = ({workers, entries, payments, reminders, from, to}) => {
 
       // Detail rows: each clock entry in the week
       wk.entries.forEach(e => {
-        const hrs = e.clock_out ? ((new Date(e.clock_out) - new Date(e.clock_in)) / 3600000).toFixed(2) : "Active";
+        const hrs = e.clock_out ? entryHrs(e).toFixed(2) : "Active";
         rows.push([
           "",
           fmtDate(e.clock_in),
@@ -290,20 +302,21 @@ const exportCSV = ({workers, entries, payments, reminders, from, to}) => {
 const ClockFace = ({now,dark=false}) => {
   const days=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
   const mos=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-  let h=now.getHours(),m=now.getMinutes(),s=now.getSeconds();
+  const p=nyParts(now); let h=p.h,m=p.mi,s=p.s;
   const ap=h>=12?"PM":"AM"; h=h%12||12;
   return(
     <div style={{textAlign:"center",marginBottom:20}}>
       <div style={{fontSize:44,fontFamily:"'Courier New',monospace",fontWeight:700,color:dark?"#fff":"#0a0a0a",letterSpacing:2,lineHeight:1}}>
         {pad(h)}:{pad(m)}:{pad(s)} <span style={{fontSize:20,color:"#888"}}>{ap}</span>
       </div>
-      <div style={{fontSize:13,color:"#888",marginTop:4,letterSpacing:1}}>{days[now.getDay()]}, {mos[now.getMonth()]} {now.getDate()}, {now.getFullYear()}</div>
+      <div style={{fontSize:13,color:"#888",marginTop:4,letterSpacing:1}}>{days[p.dow]}, {mos[p.mo-1]} {p.d}, {p.y}</div>
     </div>
   );
 };
 
 const Toast = ({msg,type,onClose}) => {
-  useEffect(()=>{const t=setTimeout(onClose,5000);return()=>clearTimeout(t);},[onClose]);
+  const closeRef=useRef(onClose); closeRef.current=onClose;
+  useEffect(()=>{const t=setTimeout(()=>closeRef.current(),5000);return()=>clearTimeout(t);},[]);
   const bg=type==="success"?T.green:type==="warning"?"#92400e":"#1e3a8a";
   return(
     <div style={{position:"fixed",top:20,right:20,zIndex:9999,background:bg,color:"#fff",padding:"14px 20px",borderRadius:12,maxWidth:360,boxShadow:"0 8px 32px rgba(0,0,0,.5)",fontSize:14,lineHeight:1.6,animation:"toastIn .3s ease"}}>
@@ -356,9 +369,9 @@ const DateRange = ({from,to,onChange}) => {
   const set=(days)=>{
     setActiveFilter(days);
     if(days===null){onChange({from:"",to:""});return;}
-    const t=new Date(),s=new Date();
-    if(days==="month")s.setDate(1);else s.setDate(t.getDate()-days);
-    onChange({from:s.toISOString().slice(0,10),to:t.toISOString().slice(0,10)});
+    const t=nyDateStr(Date.now());
+    const s=days==="month"?t.slice(0,8)+"01":addDaysStr(t,-days);
+    onChange({from:s,to:t});
   };
   return(
     <div style={{background:T.surface,borderRadius:12,padding:"14px 16px",border:`1px solid ${T.border}`,marginBottom:20}}>
@@ -442,7 +455,7 @@ export default function App() {
   const [pinDraft,    setPinDraft]    = useState({current:"",newPin:"",confirm:""});
   const [pinChangeMsg,setPinChangeMsg]= useState("");
 
-  const toast$ = (msg,type="info") => setToast({msg,type});
+  const toast$ = (msg,type="info") => setToast({msg,type,id:Date.now()+Math.random()});
 
   // ── Secure session (kept in memory only, never saved on the device) ──
   const tokRef  = useRef(null);              // manager session token
@@ -490,16 +503,20 @@ export default function App() {
     return()=>clearInterval(t);
   },[screen,loadAll]);
 
-  // Reminders
+  // Reminders (New York time; each alert fires once per worker per day)
+  const firedRef = useRef(new Set());
   useEffect(()=>{
-    const h=now.getHours(),m=now.getMinutes(),s=now.getSeconds(),dn=DAYS[now.getDay()];
+    const p=nyParts(now),mins=p.h*60+p.mi,dn=DAYS[p.dow],today=nyDateStr(now);
     const threshold=parseInt(settings.lateThreshold)||15;
+    const once=key=>{const k=today+"|"+key;if(firedRef.current.has(k))return false;firedRef.current.add(k);return true;};
     workers.forEach(w=>{
-      const ds=getSched(w)[dn];if(!ds?.active)return;
+      let ds;try{ds=getSched(w)[dn];}catch{return;}
+      if(!ds?.active||!ds.start||!ds.end)return;
       const[sh,sm]=ds.start.split(":").map(Number),[eh,em]=ds.end.split(":").map(Number);
       // Late clock-in alert
-      if(h===sh&&m===(sm+threshold)%60&&s===0){
-        if(!entries.filter(e=>e.worker_id===w.id&&isToday(e.clock_in)).some(e=>!e.clock_out)){
+      if(mins===sh*60+sm+threshold&&once(w.id+"|late")){
+        const here=entries.some(e=>e.worker_id===w.id&&(isToday(e.clock_in)||isOpenRecent(e)));
+        if(!here){
           const msg=`⏰ ${w.name} hasn't clocked in! Shift started at ${fmt24(ds.start)}.`;
           setReminders(r=>[...r,{id:Date.now()+w.id,workerId:w.id,msg,ts:Date.now()}]);
           toast$(msg,"warning");
@@ -510,7 +527,7 @@ export default function App() {
         }
       }
       // Forgot to clock out
-      if(h===eh&&m===em&&s===0&&entries.find(e=>e.worker_id===w.id&&isToday(e.clock_in)&&!e.clock_out)){
+      if(mins===eh*60+em&&entries.some(e=>e.worker_id===w.id&&isOpenRecent(e))&&once(w.id+"|end")){
         const msg=`🔔 ${w.name} is still clocked in after shift end!`;
         setReminders(r=>[...r,{id:Date.now()+w.id+1,workerId:w.id,msg,ts:Date.now()}]);
         toast$(msg,"warning");
@@ -523,13 +540,13 @@ export default function App() {
   // Data helpers
   const todayE  =wid=>entries.filter(e=>e.worker_id===wid&&isToday(e.clock_in));
   const allE    =wid=>entries.filter(e=>e.worker_id===wid);
-  const ci      =wid=>todayE(wid).some(e=>!e.clock_out);
+  const ci      =wid=>entries.some(e=>e.worker_id===wid&&isOpenRecent(e));
   const wkHrs   =wid=>hoursFrom(allE(wid));
   const allPay  =wid=>payments.filter(p=>p.worker_id===wid);
   const paid$   =wid=>allPay(wid).reduce((s,p)=>s+Number(p.amount),0);
   const earned$ =(wid,rate)=>wkHrs(wid)*rate;
   const bal$    =(wid,rate)=>Math.max(0,earned$(wid,rate)-paid$(wid));
-  const inRange =ts=>{const d=new Date(ts);if(dateRange.from&&d<new Date(dateRange.from+"T00:00:00"))return false;if(dateRange.to&&d>new Date(dateRange.to+"T23:59:59"))return false;return true;};
+  const inRange =ts=>{const d=nyDateStr(ts);if(dateRange.from&&d<dateRange.from)return false;if(dateRange.to&&d>dateRange.to)return false;return true;};
   const filtE   =wid=>allE(wid).filter(e=>inRange(e.clock_in));
   const filtPay =wid=>allPay(wid).filter(p=>inRange(p.paid_at));
 
@@ -560,14 +577,14 @@ export default function App() {
     setSaving(true);
     const{data:r,error}=await sb.rpc("worker_clock",{p_worker:wid,p_pin:wPinRef.current.pin,p_action:"in"});
     if(error||!(r&&r.ok))toast$("Error: "+(error?error.message:(r&&r.error)||"failed"),"warning");
-    else{await loadAll();toast$(`✅ ${workers.find(w=>w.id===wid)?.name} clocked IN`,"success");}
+    else{await loadAll(true);toast$(`✅ ${workers.find(w=>w.id===wid)?.name} clocked IN`,"success");}
     setSaving(false);
   };
   const clockOut=async wid=>{
     setSaving(true);
     const{data:r,error}=await sb.rpc("worker_clock",{p_worker:wid,p_pin:wPinRef.current.pin,p_action:"out"});
     if(error||!(r&&r.ok))toast$("Error: "+(error?error.message:(r&&r.error)||"failed"),"warning");
-    else{await loadAll();toast$(`🔴 ${workers.find(w=>w.id===wid)?.name} clocked OUT`,"info");}
+    else{await loadAll(true);toast$(`🔴 ${workers.find(w=>w.id===wid)?.name} clocked OUT`,"info");}
     setSaving(false);
   };
 
@@ -598,14 +615,14 @@ export default function App() {
     setSaving(true);
     const{error}=await mgrOp("worker_add",{name:newW.name,pin:newW.pin,rate:Number(newW.rate),email:newW.email,phone:newW.phone,geo_bypass:!!newW.geo_bypass,schedule:JSON.stringify(newWSched)});
     if(error)toast$("Error: "+error.message,"warning");
-    else{await loadAll();setAddingW(false);toast$(`✅ ${newW.name} added`,"success");}
+    else{await loadAll(true);setAddingW(false);toast$(`✅ ${newW.name} added`,"success");}
     setSaving(false);
   };
   const saveEdit=async wid=>{
     setSaving(true);
     const{error}=await mgrOp("worker_update",{id:wid,name:editForm.name,pin:editForm.pin,rate:Number(editForm.rate),email:editForm.email,phone:editForm.phone,geo_bypass:!!editForm.geo_bypass,schedule:JSON.stringify(editSched||DEFAULT_SCHED)});
     if(error)toast$("Error: "+error.message,"warning");
-    else{await loadAll();setEditWid(null);setEditSched(null);toast$("✅ Worker updated","success");}
+    else{await loadAll(true);setEditWid(null);setEditSched(null);toast$("✅ Worker updated","success");}
     setSaving(false);
   };
   const deleteW=async(wid,name)=>{
@@ -613,14 +630,14 @@ export default function App() {
     setSaving(true);
     const{error}=await mgrOp("worker_delete",{id:wid});
     if(error)toast$("Error: "+error.message,"warning");
-    else{await loadAll();toast$(`${name} removed`,"info");}
+    else{await loadAll(true);toast$(`${name} removed`,"info");}
     setSaving(false);
   };
   const saveSchTab=async wid=>{
     setSaving(true);
     const{error}=await mgrOp("worker_schedule",{id:wid,schedule:JSON.stringify(schDraft)});
     if(error)toast$("Error: "+error.message,"warning");
-    else{await loadAll();setExpandSch(null);toast$("✅ Schedule saved","success");}
+    else{await loadAll(true);setExpandSch(null);toast$("✅ Schedule saved","success");}
     setSaving(false);
   };
 
@@ -634,12 +651,10 @@ export default function App() {
   // Hour-validation: total must be an exact multiple of worker's hourly rate
   const validateHours = (total, rate) => {
     if (!rate || rate <= 0) return null; // no rate set, skip
-    const hoursFloat = total / rate;
-    const wholeHours = Math.floor(hoursFloat);
-    const remainder  = total - wholeHours * rate;
-    if (remainder < 0.005) return null; // close enough (float dust)
-    const needed = rate - remainder;
-    return needed;
+    const tc = Math.round(total * 100), rc = Math.round(rate * 100); // work in cents
+    const rem = tc % rc;
+    if (rem === 0) return null;
+    return (rc - rem) / 100;
   };
 
   const submitPay=async()=>{
@@ -659,7 +674,7 @@ export default function App() {
     const methods=payRows.filter(r=>parseFloat(r.amount)>0).map(r=>({method:r.method,amount:parseFloat(r.amount),...(r.method==="Check"&&r.checkNumber?{checkNumber:r.checkNumber}:{})}));
     const{error}=await mgrOp("payment_add",{worker_id:workerId,amount:total,methods,note:payNote});
     if(error){toast$("Error: "+error.message,"warning");setSaving(false);return;}
-    await loadAll();
+    await loadAll(true);
 
     // ── Auto email payment confirmation ──
     if(w?.email){
@@ -687,26 +702,44 @@ export default function App() {
     setSaving(true);
     const{error}=await mgrOp("payment_delete",{id:pid});
     if(error)toast$("Error: "+error.message,"warning");
-    else{await loadAll();toast$("Payment deleted","info");}
+    else{await loadAll(true);toast$("Payment deleted","info");}
     setSaving(false);
   };
 
+  // Turns the form's New York date + times into real timestamps. If clock-out is not after
+  // clock-in, asks whether the shift ended the next day; returns null if cancelled.
+  const buildShift=(date,inTime,outTime)=>{
+    if(!date||!inTime){toast$("Date and clock-in time are required","warning");return null;}
+    const cin=nyToDate(date,inTime);
+    if(!outTime)return{clock_in:cin.toISOString(),clock_out:null};
+    let cout=nyToDate(date,outTime);
+    if(cout<=cin){
+      if(!window.confirm(`Clock-out (${fmt24(outTime)}) is not after clock-in (${fmt24(inTime)}).\n\nOK = the shift ended the NEXT day (overnight).\nCancel = go back and fix the times.`))return null;
+      cout=nyToDate(addDaysStr(date,1),outTime);
+    }
+    if((cout-cin)/3600000>16&&!window.confirm(`This shift is ${((cout-cin)/3600000).toFixed(1)} hours long. Save anyway?`))return null;
+    return{clock_in:cin.toISOString(),clock_out:cout.toISOString()};
+  };
+
   const saveManual=async()=>{
-    if(!manEntry)return;setSaving(true);
+    if(!manEntry)return;
     const{workerId,date,inTime,outTime}=manEntry;
-    const{error}=await mgrOp("entry_add",{worker_id:workerId,clock_in:new Date(`${date}T${inTime}`).toISOString(),clock_out:outTime?new Date(`${date}T${outTime}`).toISOString():null});
+    const sh=buildShift(date,inTime,outTime);if(!sh)return;
+    setSaving(true);
+    const{error}=await mgrOp("entry_add",{worker_id:workerId,clock_in:sh.clock_in,clock_out:sh.clock_out});
     if(error)toast$("Error: "+error.message,"warning");
-    else{await loadAll();setManEntry(null);toast$("✅ Manual entry saved","success");}
+    else{await loadAll(true);setManEntry(null);toast$("✅ Manual entry saved","success");}
     setSaving(false);
   };
 
   const saveEditEntry=async()=>{
-    if(!editEntry)return;setSaving(true);
+    if(!editEntry)return;
     const{id,date,inTime,outTime}=editEntry;
-    const updates={clock_in:new Date(`${date}T${inTime}`).toISOString(),clock_out:outTime?new Date(`${date}T${outTime}`).toISOString():null};
+    const updates=buildShift(date,inTime,outTime);if(!updates)return;
+    setSaving(true);
     const{error}=await mgrOp("entry_update",{id,clock_in:updates.clock_in,clock_out:updates.clock_out});
     if(error)toast$("Error: "+error.message,"warning");
-    else{await loadAll();setEditEntry(null);toast$("✅ Entry updated","success");}
+    else{await loadAll(true);setEditEntry(null);toast$("✅ Entry updated","success");}
     setSaving(false);
   };
 
@@ -715,7 +748,7 @@ export default function App() {
     setSaving(true);
     const{error}=await mgrOp("entry_delete",{id:eid});
     if(error)toast$("Error: "+error.message,"warning");
-    else{await loadAll();toast$("Entry deleted","info");}
+    else{await loadAll(true);toast$("Entry deleted","info");}
     setSaving(false);
   };
 
@@ -773,7 +806,7 @@ export default function App() {
   if(screen==="home")return(
     <div style={{minHeight:"100vh",background:"#f8f6f2",display:"flex",flexDirection:"column",alignItems:"center",padding:"28px 16px"}}>
       <style>{CSS}</style>
-      {toast&&<Toast msg={toast.msg} type={toast.type} onClose={()=>setToast(null)}/>}
+      {toast&&<Toast key={toast.id} msg={toast.msg} type={toast.type} onClose={()=>setToast(null)}/>}
       <div style={{width:"100%",maxWidth:480}}>
         <div style={{textAlign:"center",marginBottom:26}}>
           <Logo size={80}/>
@@ -809,13 +842,13 @@ export default function App() {
 
   if(screen==="worker"&&activeW){
     const isin=ci(activeW.id),te=todayE(activeW.id),th=hoursFrom(te),wh=wkHrs(activeW.id);
-    const active=te.find(e=>!e.clock_out),ds=getSched(activeW)[DAYS[now.getDay()]];
+    const active=allE(activeW.id).filter(isOpenRecent).sort((a,b)=>new Date(b.clock_in)-new Date(a.clock_in))[0],ds=getSched(activeW)[DAYS[nyParts(now).dow]];
     const busy=saving||geoState.status==="checking";
     const geoColor=geoState.status==="ok"?T.green:geoState.status==="far"||geoState.status==="denied"?T.red:T.amber;
     return(
       <div style={{minHeight:"100vh",background:isin?"#f0fdf4":"#f8f6f2",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"28px 16px",position:"relative"}}>
         <style>{CSS}</style>
-        {toast&&<Toast msg={toast.msg} type={toast.type} onClose={()=>setToast(null)}/>}
+        {toast&&<Toast key={toast.id} msg={toast.msg} type={toast.type} onClose={()=>setToast(null)}/>}
         <button onClick={()=>{setScreen("home");setActiveW(null);setGeoState({status:"idle",msg:""}); }} style={{position:"absolute",top:24,left:24,background:"none",border:"none",cursor:"pointer",fontSize:22,color:"#bbb"}}>←</button>
         <div style={{width:"100%",maxWidth:380,textAlign:"center"}}>
           <Logo size={52}/>
@@ -849,7 +882,7 @@ export default function App() {
                 <div key={i} style={{display:"flex",justifyContent:"space-between",padding:"7px 0",borderBottom:"1px solid #f3f0ea",fontSize:13}}>
                   <span style={{color:T.green}}>▲ {fmtTime(e.clock_in)}</span>
                   <span style={{color:e.clock_out?T.red:T.amber}}>{e.clock_out?`▼ ${fmtTime(e.clock_out)}`:"● Active"}</span>
-                  <span style={{color:"#aaa"}}>{e.clock_out?`${((new Date(e.clock_out)-new Date(e.clock_in))/3600000).toFixed(2)}h`:"…"}</span>
+                  <span style={{color:"#aaa"}}>{e.clock_out?`${entryHrs(e).toFixed(2)}h`:"…"}</span>
                 </div>
               ))}
             </div>
@@ -874,7 +907,7 @@ export default function App() {
     return(
       <div style={{minHeight:"100vh",background:T.dark,color:"#fff"}}>
         <style>{CSS}</style>
-        {toast&&<Toast msg={toast.msg} type={toast.type} onClose={()=>setToast(null)}/>}
+        {toast&&<Toast key={toast.id} msg={toast.msg} type={toast.type} onClose={()=>setToast(null)}/>}
 
         {/* PAYMENT MODAL */}
         {payModal&&(()=>{
@@ -1168,7 +1201,7 @@ export default function App() {
             <div>
               <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:18}}>
                 <h2 style={{fontFamily:"Georgia,serif",fontSize:22,margin:0}}>Clock Logs</h2>
-                <button onClick={()=>setManEntry({workerId:workers[0]?.id,date:new Date().toISOString().slice(0,10),inTime:"09:00",outTime:""})} style={{background:T.gold,border:"none",color:T.dark,padding:"9px 18px",borderRadius:8,cursor:"pointer",fontWeight:700}}>+ Manual Entry</button>
+                <button onClick={()=>setManEntry({workerId:workers[0]?.id,date:nyDateStr(Date.now()),inTime:"09:00",outTime:""})} style={{background:T.gold,border:"none",color:T.dark,padding:"9px 18px",borderRadius:8,cursor:"pointer",fontWeight:700}}>+ Manual Entry</button>
               </div>
               {manEntry&&(
                 <div style={{background:T.surface,borderRadius:14,padding:20,border:`1px solid ${T.gold}`,marginBottom:18}}>
@@ -1188,9 +1221,9 @@ export default function App() {
                   <div style={{padding:"12px 18px",borderBottom:`1px solid ${T.border}`,display:"flex",justifyContent:"space-between"}}><span style={{fontFamily:"Georgia,serif",fontWeight:700,fontSize:15}}>{w.name}</span><span style={{fontSize:12,color:T.faint}}>{a.length} entries</span></div>
                   {a.map((e,i)=>{
                     const menuOpen=logMenu===e.id;
-                    const dateStr=e.clock_in?new Date(e.clock_in).toISOString().slice(0,10):"";
-                    const inT=e.clock_in?`${pad(new Date(e.clock_in).getHours())}:${pad(new Date(e.clock_in).getMinutes())}`:"";
-                    const outT=e.clock_out?`${pad(new Date(e.clock_out).getHours())}:${pad(new Date(e.clock_out).getMinutes())}`:"";
+                    const dateStr=e.clock_in?nyDateStr(e.clock_in):"";
+                    const inT=e.clock_in?nyTimeStr(e.clock_in):"";
+                    const outT=e.clock_out?nyTimeStr(e.clock_out):"";
                     return(
                       <div key={e.id||i} style={{position:"relative",padding:"10px 18px",borderBottom:`1px solid ${T.dark}`,display:"flex",justifyContent:"space-between",fontSize:13,alignItems:"center"}}>
                         {/* Three-dot button — top-front */}
@@ -1206,7 +1239,7 @@ export default function App() {
                         <span style={{color:T.faint,paddingLeft:28}}>{fmtDate(e.clock_in)}</span>
                         <span style={{color:"#4ade80"}}>▲ {fmtTime(e.clock_in)}</span>
                         <span style={{color:e.clock_out?T.red:T.amber}}>{e.clock_out?`▼ ${fmtTime(e.clock_out)}`:"● Active"}</span>
-                        <span style={{color:"#888"}}>{e.clock_out?`${((new Date(e.clock_out)-new Date(e.clock_in))/3600000).toFixed(2)}h`:"…"}</span>
+                        <span style={{color:"#888"}}>{e.clock_out?`${entryHrs(e).toFixed(2)}h`:"…"}</span>
                         {e.manual&&<span style={{color:T.gold,fontSize:11}}>Manual</span>}
                       </div>
                     );
